@@ -1,0 +1,18 @@
+# training outputs (checkpoints can be large; share chosen runs another way)
+runs/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# notebooks and editors
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
