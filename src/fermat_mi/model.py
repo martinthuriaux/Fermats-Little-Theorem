@@ -176,6 +176,34 @@ class Transformer(nn.Module):
             x = block(x)
         return self.ln_final(x) @ self.W_U
 
+    def last_logits(self, tokens: torch.Tensor) -> torch.Tensor:
+        """Logits at the last position only: (batch, d_vocab_out), equal to ``self(tokens)[:, -1]``.
+
+        With one layer, nothing computed at the other positions after attention reaches the last position, so this
+        computes the keys and values everywhere but the query, the MLP and the unembedding at the last position only:
+        about three times less work, which is what makes training on a laptop practical. Hooks are not called. With
+        more than one layer it falls back to the full forward pass.
+        """
+        if self.cfg.n_layers != 1:
+            return self(tokens)[:, -1]
+        if tokens.dim() == 1:
+            tokens = tokens[None]
+        batch, n = tokens.shape
+        if n > self.cfg.n_ctx:
+            raise ValueError(f"sequence of length {n} is longer than n_ctx = {self.cfg.n_ctx}")
+        block = self.blocks[0]
+        attn = block.attn
+        x = self.W_E[tokens] + self.W_pos[:n]
+        xn = block.ln1(x)
+        k = torch.einsum("bpd,hde->bphe", xn, attn.W_K)
+        v = torch.einsum("bpd,hde->bphe", xn, attn.W_V)
+        q = torch.einsum("bd,hde->bhe", xn[:, -1], attn.W_Q)
+        pattern = (torch.einsum("bhe,bkhe->bhk", q, k) / math.sqrt(attn.d_head)).softmax(dim=-1)
+        z = torch.einsum("bhk,bkhe->bhe", pattern, v)
+        mid = x[:, -1] + torch.einsum("bhe,hed->bd", z, attn.W_O)
+        post = mid + block.mlp(block.ln2(mid))
+        return self.ln_final(post) @ self.W_U
+
     @property
     def n_params(self) -> int:
         return sum(w.numel() for w in self.parameters())

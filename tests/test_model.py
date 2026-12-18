@@ -82,3 +82,26 @@ def test_unknown_hook_name_raises():
 def test_hook_returning_wrong_shape_raises():
     with pytest.raises(ValueError):
         make_model().run_with_hooks(random_tokens(), [("blocks.0.hook_mlp_out", lambda x, hook: x[:, :1])])
+
+
+@pytest.mark.parametrize("normalization", [False, True])
+def test_last_logits_match_the_full_forward_pass(normalization):
+    model = make_model(normalization=normalization)
+    tokens = random_tokens(64)
+    assert torch.allclose(model.last_logits(tokens), model(tokens)[:, -1], atol=1e-5)
+
+
+def test_last_logits_give_the_same_gradients():
+    model = make_model()
+    tokens, labels = random_tokens(64), torch.randint(0, D_OUT, (64,), generator=torch.Generator().manual_seed(1))
+    params = list(model.parameters())
+    full = torch.autograd.grad(torch.nn.functional.cross_entropy(model(tokens)[:, -1], labels), params)
+    fast = torch.autograd.grad(torch.nn.functional.cross_entropy(model.last_logits(tokens), labels), params)
+    for g1, g2 in zip(full, fast):
+        assert torch.allclose(g1, g2, atol=1e-6)
+
+
+def test_last_logits_with_two_layers_fall_back():
+    model = make_model(n_layers=2)
+    tokens = random_tokens()
+    assert torch.allclose(model.last_logits(tokens), model(tokens)[:, -1])

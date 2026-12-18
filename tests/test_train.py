@@ -87,3 +87,22 @@ def test_plot(tmp_path):
     run_dir = train(tiny_config(tmp_path), verbose=False)
     fig, path = plot_training(run_dir)
     assert path.exists()
+
+
+def test_finished_flag_and_early_stop(tmp_path):
+    run_dir = train(tiny_config(tmp_path, run_name="full"), verbose=False)
+    meta = json.loads((run_dir / "config.json").read_text())
+    assert meta["finished"] and meta["last_step"] == 40 and "stopped_early" not in meta
+    # any accuracy is >= 0.01, so it has held from step 10 and training stops at step 30 (held for 20 steps)
+    run_dir = train(tiny_config(tmp_path, run_name="early", until=0.01, hold=20), verbose=False)
+    meta = json.loads((run_dir / "config.json").read_text())
+    assert meta["last_step"] == 30 and "stopped_early" in meta
+    assert [r["step"] for r in load_metrics(run_dir)] == [0, 10, 20, 30]
+    assert list_checkpoints(run_dir) == [0, 20, 30]
+
+
+def test_mul_task_trains_and_logs_by_first_factor(tmp_path):
+    run_dir = train(tiny_config(tmp_path, task="mul", p=7, run_name="mul"), verbose=False)
+    assert set(load_metrics(run_dir)[-1]["test_acc_by_base"]) == {str(a) for a in range(1, 7)}
+    run = load_run(run_dir)
+    assert run.spec.task == "mul" and len(run.data) == 36

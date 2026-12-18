@@ -5,14 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fermat-mi"
 version = "0.1.0"
-description = "Does a small transformer trained on a^k mod p learn Fermat's little theorem? Training and mechanistic interpretability."
+description = "Does a one-layer transformer trained on a^k mod p learn Fermat's little theorem? Training, tests and figures of the blog post."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["torch>=2.0", "numpy>=1.22"]
 
 [project.optional-dependencies]
 plot = ["matplotlib>=3.5"]
-dev = ["pytest>=7"]
+notebook = ["matplotlib>=3.5", "pandas>=1.5", "jupyterlab>=4"]
+dev = ["pytest>=7", "pandas>=1.5"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

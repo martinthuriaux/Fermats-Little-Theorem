@@ -41,7 +41,11 @@ def _opt(default, help: str = "", **extra):
 @dataclass
 class TrainConfig:
     # task and data
-    task: str = _opt("power", "power: a^k mod p | product: a*k mod p (control) | add: (a+b) mod p (Nanda et al.)", choices=TASKS)
+    task: str = _opt(
+        "power",
+        "power: a^k mod p | product: a*k mod p (control) | mul: a*b mod p, one token each | add: (a+b) mod p (Nanda et al.)",
+        choices=TASKS,
+    )
     p: int = _opt(7, "prime modulus")
     n_digits: int = _opt(4, "decimal digits of the exponent k (power, product)")
     frac_train: float = _opt(0.3, "fraction of the exponents (of the pairs, for add) used for training")
@@ -61,7 +65,9 @@ class TrainConfig:
     beta1: float = _opt(0.9, "AdamW beta1")
     beta2: float = _opt(0.98, "AdamW beta2")
     warmup_steps: int = _opt(10, "steps of linear learning-rate warm-up")
-    steps: int = _opt(40_000, "optimisation steps")
+    steps: int = _opt(40_000, "optimisation steps (at most, with --until)")
+    until: float = _opt(0.0, "stop early once test accuracy has stayed at or above this for --hold steps (0: never)")
+    hold: int = _opt(2_000, "steps that test accuracy must stay at or above --until before stopping")
     batch_size: int = _opt(0, "examples per step; 0 = full batch")
     # logging
     eval_every: int = _opt(100, "evaluate on the whole train and test sets every N steps")
@@ -69,10 +75,12 @@ class TrainConfig:
     print_every: int = _opt(1000, "print a progress line every N steps")
     out_dir: str = _opt("runs", "parent folder of the run folders")
     run_name: str = _opt("", "run folder name (default: <task>_p<p>_d<n_digits>_s<seed>)")
-    device: str = _opt("auto", "auto (cuda if available, else cpu), cpu, cuda or mps")
+    device: str = _opt("auto", "auto (cuda, else mps on Apple silicon, else cpu), cpu, cuda or mps")
 
     def __post_init__(self) -> None:
-        for name in ("steps", "eval_every", "ckpt_every", "print_every"):
+        if not 0 <= self.until <= 1:
+            raise ValueError("until must be between 0 and 1")
+        for name in ("steps", "hold", "eval_every", "ckpt_every", "print_every"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be at least 1")
         if self.run_name in (".", "..") or "/" in self.run_name or "\\" in self.run_name:
@@ -80,8 +88,8 @@ class TrainConfig:
 
 
 def default_run_name(cfg: TrainConfig) -> str:
-    if cfg.task == "add":
-        name = f"add_p{cfg.p}_s{cfg.seed}"
+    if cfg.task in ("add", "mul"):
+        name = f"{cfg.task}_p{cfg.p}_s{cfg.seed}"
     else:
         name = f"{cfg.task}_p{cfg.p}_d{cfg.n_digits}_s{cfg.seed}"
     if cfg.data_seed is not None and cfg.data_seed != cfg.seed:
@@ -91,7 +99,11 @@ def default_run_name(cfg: TrainConfig) -> str:
 
 def resolve_device(name: str) -> torch.device:
     if name == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
     return torch.device(name)
 
 
@@ -108,7 +120,7 @@ def evaluate(model: Transformer, tokens: torch.Tensor, labels: torch.Tensor, chu
     model.eval()
     total, preds = 0.0, []
     for i in range(0, len(tokens), chunk):
-        logits = model(tokens[i : i + chunk])[:, -1]
+        logits = model.last_logits(tokens[i : i + chunk])
         total += cross_entropy(logits, labels[i : i + chunk], reduction="sum").item()
         preds.append(logits.argmax(-1))
     pred = torch.cat(preds)
@@ -181,7 +193,8 @@ def train(cfg: TrainConfig, overwrite: bool = False, verbose: bool = True) -> Pa
     warmup = max(cfg.warmup_steps, 1)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min((s + 1) / warmup, 1.0))
     gen = torch.Generator().manual_seed(cfg.seed)
-    bases = np.unique(a_test) if spec.uses_digits else None
+    bases = np.unique(a_test) if spec.task != "add" else None
+    stop, since = cfg.steps, None  # with --until: the step where training stops, and since when accuracy held
     t0 = time.perf_counter()
 
     if verbose:
@@ -193,7 +206,7 @@ def train(cfg: TrainConfig, overwrite: bool = False, verbose: bool = True) -> Pa
 
     with open(run_dir / "metrics.jsonl", "w") as metrics:
 
-        def log(step: int) -> None:
+        def log(step: int) -> float:
             train_loss, train_acc, _ = evaluate(model, x_train, y_train)
             test_loss, test_acc, pred = evaluate(model, x_test, y_test)
             row = {
@@ -217,6 +230,7 @@ def train(cfg: TrainConfig, overwrite: bool = False, verbose: bool = True) -> Pa
                     f"test loss {test_loss:.2e} acc {test_acc:.3f} | {row['elapsed_s']:.0f} s",
                     flush=True,
                 )
+            return test_acc
 
         def save(step: int) -> None:
             torch.save({"step": step, "model": model.state_dict()}, run_dir / "ckpts" / f"step_{step:06d}.pt")
@@ -230,15 +244,29 @@ def train(cfg: TrainConfig, overwrite: bool = False, verbose: bool = True) -> Pa
                 x, y = x_train[idx], y_train[idx]
             else:
                 x, y = x_train, y_train
-            loss = cross_entropy(model(x)[:, -1], y)
+            loss = cross_entropy(model.last_logits(x), y)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
             sched.step()
             if step % cfg.eval_every == 0 or step == cfg.steps:
-                log(step)
-            if step % cfg.ckpt_every == 0 or step == cfg.steps:
+                acc = log(step)
+                if cfg.until > 0:
+                    since = (step if since is None else since) if acc >= cfg.until else None
+                    if since is not None and step - since >= cfg.hold:
+                        stop = step
+            if step % cfg.ckpt_every == 0 or step == stop:
                 save(step)
+            if step == stop:
+                break
+    meta["last_step"] = stop
+    meta["finished"] = True  # written only once training has ended, so an interrupted run can be told apart
+    if stop < cfg.steps:
+        meta["stopped_early"] = f"test accuracy >= {cfg.until} held for {cfg.hold} steps"
+    meta["train_seconds"] = round(time.perf_counter() - t0, 1)
+    (run_dir / "config.json").write_text(json.dumps(meta, indent=2))
+    if verbose and stop < cfg.steps:
+        print(f"stopped at step {stop}: test accuracy held at or above {cfg.until} for {cfg.hold} steps", flush=True)
     return run_dir
 
 

@@ -1,5 +1,6 @@
-# training outputs (checkpoints can be large; share chosen runs another way)
+# training outputs and test results (checkpoints can be large; share chosen runs another way)
 runs/
+results/
 
 # Python
 __pycache__/

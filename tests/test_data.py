@@ -57,7 +57,7 @@ def test_orders_mod_7():
     assert [order(a, 7) for a in range(1, 7)] == [1, 3, 6, 3, 6, 2]
 
 
-@pytest.mark.parametrize("task", ["power", "product", "add"])
+@pytest.mark.parametrize("task", ["power", "product", "mul", "add"])
 def test_encode_decode_roundtrip(task):
     spec = TaskSpec(task, 7, 3)
     data = make_dataset(spec)
@@ -111,3 +111,16 @@ def test_bad_arguments():
         make_dataset(TaskSpec("add", 7), split="exponent")
     with pytest.raises(ValueError):
         make_dataset(TaskSpec("power", 7, 2), frac_train=1.0)
+
+
+def test_mul_one_token_each():
+    spec = TaskSpec("mul", 7)
+    data = make_dataset(spec, frac_train=0.5, seed=3)
+    assert len(data) == 36 and data.split == "pair" and len(data.train_idx) == 18
+    assert spec.d_vocab == 13 and spec.eq_token == 12 and spec.n_ctx == 3
+    # b -> b - 1, a -> (p - 1) + (a - 1): the first and second factors never share a token
+    assert set(data.tokens[:, 1]) == set(range(6)) and set(data.tokens[:, 0]) == set(range(6, 12))
+    assert np.array_equal(data.labels, (data.a * data.k) % 7)
+    # the same held-out pairs as a permutation of every (a, b) pair, a first
+    perm = np.random.default_rng(3).permutation(36)
+    assert np.array_equal(data.train_idx, np.sort(perm[:18]))

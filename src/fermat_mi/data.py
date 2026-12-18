@@ -1,10 +1,12 @@
 """Synthetic datasets for the Fermat-MI experiments.
 
-Three tasks, each a function of two operands:
+Four tasks, each a function of two operands:
 
     power    a^k mod p      main task. By Fermat's little theorem the answer
                             depends on k only through k mod (p - 1).
     product  a*k mod p      control task. Depends on k through k mod p.
+    mul      a*b mod p      control with one token per operand, a and b from 1
+                            to p - 1 (each operand has its own tokens).
     add      (a + b) mod p  reproduction of Nanda et al. (2023); both operands
                             are single tokens.
 
@@ -21,6 +23,8 @@ through the theorem, so nothing in the data pipeline assumes the rule under test
 
 Token ids for power/product: 0-9 are the digits, 10 is "=", and 11 + (a - 1) is
 the base a, for a = 1, ..., p-1. For add: 0, ..., p-1 are the numbers, p is "=".
+For mul: b - 1 for the second operand, (p - 1) + (a - 1) for the first, 2(p - 1)
+for "=".
 """
 from __future__ import annotations
 
@@ -29,7 +33,7 @@ from typing import List, Tuple
 
 import numpy as np
 
-TASKS = ("power", "product", "add")
+TASKS = ("power", "product", "mul", "add")
 DIGIT_TASKS = ("power", "product")
 SPLITS = ("auto", "exponent", "pair")
 EQ_TOKEN = 10  # "=" in the digit vocabulary
@@ -114,10 +118,14 @@ class TaskSpec:
 
     @property
     def eq_token(self) -> int:
+        if self.task == "mul":
+            return 2 * (self.p - 1)
         return EQ_TOKEN if self.uses_digits else self.p
 
     @property
     def d_vocab(self) -> int:
+        if self.task == "mul":
+            return 2 * (self.p - 1) + 1
         return BASE_OFFSET + (self.p - 1) if self.uses_digits else self.p + 1
 
     @property
@@ -130,12 +138,14 @@ class TaskSpec:
 
     @property
     def bases(self) -> np.ndarray:
-        """Values of the first operand: 1..p-1 for power/product, 0..p-1 for add."""
-        return np.arange(1, self.p) if self.uses_digits else np.arange(self.p)
+        """Values of the first operand: 1..p-1 for power/product/mul, 0..p-1 for add."""
+        return np.arange(self.p) if self.task == "add" else np.arange(1, self.p)
 
     @property
     def second_operands(self) -> np.ndarray:
-        """Values of the second operand: 0..10^n_digits - 1 for power/product, 0..p-1 for add."""
+        """Values of the second operand: 0..10^n_digits - 1 for power/product, 1..p-1 for mul, 0..p-1 for add."""
+        if self.task == "mul":
+            return np.arange(1, self.p)
         return np.arange(10**self.n_digits) if self.uses_digits else np.arange(self.p)
 
     @property
@@ -151,6 +161,8 @@ class TaskSpec:
 
     def base_token(self, a) -> np.ndarray:
         a = np.asarray(a, dtype=np.int64)
+        if self.task == "mul":
+            return (self.p - 1) + (a - 1)
         return BASE_OFFSET + (a - 1) if self.uses_digits else a
 
     def encode(self, a, k) -> np.ndarray:
@@ -160,6 +172,8 @@ class TaskSpec:
         eq = np.full((len(a), 1), self.eq_token, dtype=np.int64)
         if self.uses_digits:
             return np.concatenate([self.base_token(a)[:, None], to_digits(k, self.n_digits), eq], axis=1)
+        if self.task == "mul":
+            return np.concatenate([self.base_token(a)[:, None], (k - 1)[:, None], eq], axis=1)
         return np.concatenate([a[:, None], k[:, None], eq], axis=1)
 
     def decode(self, tokens) -> Tuple[np.ndarray, np.ndarray]:
@@ -167,6 +181,8 @@ class TaskSpec:
         tokens = np.atleast_2d(np.asarray(tokens, dtype=np.int64))
         if self.uses_digits:
             return tokens[:, 0] - BASE_OFFSET + 1, from_digits(tokens[:, 1 : 1 + self.n_digits])
+        if self.task == "mul":
+            return tokens[:, 0] - (self.p - 1) + 1, tokens[:, 1] + 1
         return tokens[:, 0], tokens[:, 1]
 
     def label(self, a, k) -> np.ndarray:
@@ -175,7 +191,7 @@ class TaskSpec:
         k = np.atleast_1d(np.asarray(k, dtype=np.int64))
         if self.task == "power":
             return np.array([pow(int(x), int(y), self.p) for x, y in zip(a, k)], dtype=np.int64)
-        if self.task == "product":
+        if self.task in ("product", "mul"):
             return (a * k) % self.p
         return (a + k) % self.p
 
@@ -187,6 +203,8 @@ class TaskSpec:
     def token_names(self) -> List[str]:
         if self.uses_digits:
             return [str(d) for d in range(10)] + ["="] + [f"a={a}" for a in range(1, self.p)]
+        if self.task == "mul":
+            return [f"b={b}" for b in range(1, self.p)] + [f"a={a}" for a in range(1, self.p)] + ["="]
         return [str(x) for x in range(self.p)] + ["="]
 
 
@@ -216,7 +234,7 @@ def make_dataset(spec: TaskSpec, frac_train: float = 0.3, seed: int = 0, split: 
     split="exponent" (default for power/product) puts a random ``frac_train`` of
     the exponents in training, each with every base; the test exponents never
     appear in training, so the model can only answer them by finding a rule.
-    split="pair" (default for add, as in Nanda et al.) splits random pairs.
+    split="pair" (default for mul and add, as in Nanda et al.) splits random pairs.
     """
     if not 0 < frac_train < 1:
         raise ValueError("frac_train must be between 0 and 1")
